@@ -1,4 +1,4 @@
-name: Build Kernel for Xiaomi 10 (umi) with SukiSU
+name: "小米10（umi）构建内核，使用SukiSU"
 
 on:
   workflow_dispatch:
@@ -8,9 +8,9 @@ on:
         required: true
         default: 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource'
       KERNEL_BRANCH:
-        description: '内核源码分支 (例如 umi-s-oss 对应Android 12)'
+        description: '内核源码分支'
         required: true
-        default: 'umi-s-oss'
+        default: 'umi-q-oss'
       SUKISU_BRANCH:
         description: 'SukiSU 分支'
         required: true
@@ -18,7 +18,7 @@ on:
       DEFCONFIG:
         description: '内核 defconfig 文件名'
         required: true
-        default: 'vendor/umi_user_defconfig'
+        default: 'umi_user_defconfig'
       CLANG_VERSION:
         description: 'Clang 版本'
         required: true
@@ -60,29 +60,10 @@ jobs:
       - name: Download Clang toolchain
         run: |
           mkdir -p clang
-          cd clang
-          # 使用 ZyC clang (稳定且适合小米内核)
-          wget -q https://raw.githubusercontent.com/AhabbsciworCeh662/ZyCromerux-clang/main/Clang-main-link.txt -O link.txt 2>/dev/null || true
-          if [ -f link.txt ] && [ -s link.txt ]; then
-            wget -q $(cat link.txt) -O clang.tar.gz
-          else
-            # 备用: 使用 aosp clang
-            wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${{ github.event.inputs.CLANG_VERSION }}.tar.gz -O clang.tar.gz
-          fi
-          tar -xf clang.tar.gz 2>/dev/null || true
-          rm -f clang.tar.gz link.txt
-
-      - name: Setup Clang (fallback to system + standalone)
-        run: |
-          # 如果上一步下载失败，使用 proton-clang 作为后备
-          if [ ! -f clang/bin/clang ]; then
-            echo "Primary clang download failed, using proton-clang..."
-            rm -rf clang
-            git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
-          fi
+          # 使用 proton-clang (稳定且兼容性好)
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
           echo "$(pwd)/clang/bin" >> $GITHUB_PATH
-          # 验证 clang 可用
-          ls clang/bin/clang && clang/bin/clang --version || echo "WARNING: clang not found"
+          clang/bin/clang --version
 
       - name: Integrate SukiSU into kernel
         run: |
@@ -93,7 +74,6 @@ jobs:
           # 验证集成成功
           if [ -d "KernelSU" ] || [ -d "drivers/kernelsu" ]; then
             echo "✅ SukiSU integrated successfully"
-            # 显示版本信息
             cat KernelSU/kernel/ksu.c 2>/dev/null | grep -i "version" | head -5 || true
           else
             echo "❌ SukiSU integration failed!"
@@ -103,20 +83,49 @@ jobs:
       - name: Configure kernel with SukiSU support
         run: |
           cd kernel_source
-          # 启用 KernelSU 相关配置
-          if [ -f "arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}" ]; then
-            # 确保 KSU 相关配置启用
-            echo "CONFIG_KPROBES=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
-            echo "CONFIG_HAVE_KPROBES=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
-            echo "CONFIG_KPROBE_EVENTS=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
-            echo "CONFIG_OVERLAY_FS=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
-            echo "CONFIG_KSU=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
-          else
-            echo "❌ Defconfig not found: ${{ github.event.inputs.DEFCONFIG }}"
-            echo "Available defconfigs:"
-            ls arch/arm64/configs/ | grep -i umi
-            exit 1
+          
+          # 列出所有可用的 defconfig（便于排查）
+          echo "=== Available defconfigs containing 'umi' or 'kona' ==="
+          find arch/arm64/configs/ -name "*umi*" -o -name "*kona*" -o -name "*sm8250*" 2>/dev/null || true
+          echo "=== Defconfigs in vendor/ subdirectory (if exists) ==="
+          ls arch/arm64/configs/vendor/ 2>/dev/null | grep -i "umi\|kona" || true
+          echo "=== All top-level defconfigs ==="
+          ls arch/arm64/configs/ | head -50
+          echo "========================"
+          
+          # 尝试查找 defconfig
+          DEFCONFIG="${{ github.event.inputs.DEFCONFIG }}"
+          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "⚠️ Not found: arch/arm64/configs/$DEFCONFIG"
+            # 尝试在 vendor/ 子目录下查找
+            if [ -f "arch/arm64/configs/vendor/$DEFCONFIG" ]; then
+              DEFCONFIG="vendor/$DEFCONFIG"
+              echo "✅ Found in vendor/: $DEFCONFIG"
+            else
+              # 尝试模糊匹配
+              FOUND=$(find arch/arm64/configs/ -name "*umi*" | head -1)
+              if [ -n "$FOUND" ]; then
+                DEFCONFIG=$(echo "$FOUND" | sed 's|arch/arm64/configs/||')
+                echo "✅ Auto-detected: $DEFCONFIG"
+              else
+                echo "❌ No umi defconfig found!"
+                echo "Available defconfigs:"
+                ls arch/arm64/configs/
+                ls arch/arm64/configs/vendor/ 2>/dev/null || true
+                exit 1
+              fi
+            fi
           fi
+          
+          echo "DEFCONFIG=$DEFCONFIG" >> $GITHUB_ENV
+          
+          # 启用 KernelSU 相关配置
+          echo "CONFIG_KPROBES=y" >> arch/arm64/configs/$DEFCONFIG
+          echo "CONFIG_HAVE_KPROBES=y" >> arch/arm64/configs/$DEFCONFIG
+          echo "CONFIG_KPROBE_EVENTS=y" >> arch/arm64/configs/$DEFCONFIG
+          echo "CONFIG_OVERLAY_FS=y" >> arch/arm64/configs/$DEFCONFIG
+          echo "CONFIG_KSU=y" >> arch/arm64/configs/$DEFCONFIG
+          echo "✅ Using defconfig: $DEFCONFIG"
 
       - name: Build kernel
         run: |
@@ -124,37 +133,23 @@ jobs:
           
           export ARCH=arm64
           export SUBARCH=arm64
-          export KBUILD_COMPILER_STRING="$(clang --version | head -n 1)"
           
-          # 如果有 clang，使用 clang 编译
-          if command -v clang &> /dev/null; then
-            export CC=clang
-            export CROSS_COMPILE=aarch64-linux-gnu-
-            export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-            
-            MAKE_ARGS="
-              ARCH=arm64
-              CC=clang
-              CROSS_COMPILE=aarch64-linux-gnu-
-              LLVM=1
-              LLVM_IAS=1
-            "
-          else
-            export CROSS_COMPILE=aarch64-linux-gnu-
-            MAKE_ARGS="
-              ARCH=arm64
-              CROSS_COMPILE=aarch64-linux-gnu-
-            "
-          fi
+          MAKE_ARGS="
+            ARCH=arm64
+            CC=clang
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          "
           
           # 生成 defconfig
-          make O=out $MAKE_ARGS ${{ github.event.inputs.DEFCONFIG }}
+          make O=out $MAKE_ARGS ${{ env.DEFCONFIG || github.event.inputs.DEFCONFIG }}
           
           # 确认 KSU 启用
           grep -q "CONFIG_KSU=y" out/.config && echo "✅ KSU enabled in config" || echo "⚠️ KSU not found in config"
           
           # 编译内核
-          make O=out $MAKE_ARGS -j$(nproc --all) 2>&1 | tail -50
+          make O=out $MAKE_ARGS -j$(nproc --all) 2>&1 | tail -100
           
           # 检查编译结果
           if [ -f out/arch/arm64/boot/Image ]; then
@@ -163,15 +158,18 @@ jobs:
           elif [ -f out/arch/arm64/boot/Image.gz ]; then
             echo "✅ Kernel Image.gz built successfully"
             ls -la out/arch/arm64/boot/Image.gz
+          elif [ -f out/arch/arm64/boot/Image.gz-dtb ]; then
+            echo "✅ Kernel Image.gz-dtb built successfully"
+            ls -la out/arch/arm64/boot/Image.gz-dtb
           else
-            echo "❌ Kernel build failed!"
+            echo "❌ Kernel build failed! Checking for errors..."
+            find out/ -name "Image*" 2>/dev/null
             exit 1
           fi
 
       - name: Collect DTB
         run: |
           cd kernel_source
-          # 查找并合并 DTB 文件
           find out/arch/arm64/boot/dts -name "*.dtb" -exec cat {} + > out/arch/arm64/boot/dtb 2>/dev/null || true
           if [ -f out/arch/arm64/boot/dtb ] && [ -s out/arch/arm64/boot/dtb ]; then
             echo "✅ DTB collected"
@@ -182,10 +180,7 @@ jobs:
 
       - name: Package with AnyKernel3
         run: |
-          # 克隆 AnyKernel3
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 anykernel
-          
-          # 清理不需要的文件
           rm -rf anykernel/.git anykernel/.github anykernel/README.md
           
           # 复制本仓库中的自定义 anykernel.sh
@@ -198,6 +193,8 @@ jobs:
             cp kernel_source/out/arch/arm64/boot/Image anykernel/kernels/Image
           elif [ -f kernel_source/out/arch/arm64/boot/Image.gz ]; then
             cp kernel_source/out/arch/arm64/boot/Image.gz anykernel/kernels/Image.gz
+          elif [ -f kernel_source/out/arch/arm64/boot/Image.gz-dtb ]; then
+            cp kernel_source/out/arch/arm64/boot/Image.gz-dtb anykernel/kernels/Image.gz-dtb
           fi
           
           if [ -f kernel_source/out/arch/arm64/boot/dtb ] && [ -s kernel_source/out/arch/arm64/boot/dtb ]; then
@@ -214,7 +211,7 @@ jobs:
           name: Kernel_MIUI_umi_SukiSU_${{ env.BUILD_TIME }}
           path: Kernel_MIUI_umi_SukiSU_*.zip
 
-      - name: Create Release (optional)
+      - name: Create Release
         if: success()
         uses: softprops/action-gh-release@v1
         with:
@@ -226,10 +223,11 @@ jobs:
             - Kernel version: ${{ env.KERNEL_VERSION }}
             - SukiSU branch: ${{ github.event.inputs.SUKISU_BRANCH }}
             - Source: ${{ github.event.inputs.KERNEL_REPO }} (${{ github.event.inputs.KERNEL_BRANCH }})
+            - Defconfig: ${{ env.DEFCONFIG }}
             - Build time: ${{ env.BUILD_TIME }}
             
             ### 刷入方式
-            通过 TWRP Recovery 或 Franco Kernel Manager 刷入 zip 包
+            通过 TWRP Recovery 刷入 zip 包
           files: Kernel_MIUI_umi_SukiSU_*.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
