@@ -1,0 +1,235 @@
+name: Build Kernel for Xiaomi 10 (umi) with SukiSU
+
+on:
+  workflow_dispatch:
+    inputs:
+      KERNEL_REPO:
+        description: '内核源码仓库地址'
+        required: true
+        default: 'https://github.com/MiCode/Xiaomi_Kernel_OpenSource'
+      KERNEL_BRANCH:
+        description: '内核源码分支 (例如 umi-s-oss 对应Android 12)'
+        required: true
+        default: 'umi-s-oss'
+      SUKISU_BRANCH:
+        description: 'SukiSU 分支'
+        required: true
+        default: 'main'
+      DEFCONFIG:
+        description: '内核 defconfig 文件名'
+        required: true
+        default: 'vendor/umi_user_defconfig'
+      CLANG_VERSION:
+        description: 'Clang 版本'
+        required: true
+        default: 'r530567'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Setup environment
+        run: |
+          echo "BUILD_TIME=$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
+          sudo apt-get update
+          sudo apt-get install -y \
+            git make bc bison flex libssl-dev libelf-dev \
+            zip unzip curl wget cpio python3 python-is-python3 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            libncurses-dev
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          df -h
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 -b ${{ github.event.inputs.KERNEL_BRANCH }} \
+            ${{ github.event.inputs.KERNEL_REPO }} kernel_source
+          cd kernel_source
+          echo "KERNEL_VERSION=$(make kernelversion)" >> $GITHUB_ENV
+
+      - name: Download Clang toolchain
+        run: |
+          mkdir -p clang
+          cd clang
+          # 使用 ZyC clang (稳定且适合小米内核)
+          wget -q https://raw.githubusercontent.com/AhabbsciworCeh662/ZyCromerux-clang/main/Clang-main-link.txt -O link.txt 2>/dev/null || true
+          if [ -f link.txt ] && [ -s link.txt ]; then
+            wget -q $(cat link.txt) -O clang.tar.gz
+          else
+            # 备用: 使用 aosp clang
+            wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${{ github.event.inputs.CLANG_VERSION }}.tar.gz -O clang.tar.gz
+          fi
+          tar -xf clang.tar.gz 2>/dev/null || true
+          rm -f clang.tar.gz link.txt
+
+      - name: Setup Clang (fallback to system + standalone)
+        run: |
+          # 如果上一步下载失败，使用 proton-clang 作为后备
+          if [ ! -f clang/bin/clang ]; then
+            echo "Primary clang download failed, using proton-clang..."
+            rm -rf clang
+            git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
+          fi
+          echo "$(pwd)/clang/bin" >> $GITHUB_PATH
+          # 验证 clang 可用
+          ls clang/bin/clang && clang/bin/clang --version || echo "WARNING: clang not found"
+
+      - name: Integrate SukiSU into kernel
+        run: |
+          cd kernel_source
+          # 集成 SukiSU
+          curl -LSs "https://raw.githubusercontent.com/pzqqt/SukiSU-Ultra/main/kernel/setup.sh" | bash -s ${{ github.event.inputs.SUKISU_BRANCH }}
+          
+          # 验证集成成功
+          if [ -d "KernelSU" ] || [ -d "drivers/kernelsu" ]; then
+            echo "✅ SukiSU integrated successfully"
+            # 显示版本信息
+            cat KernelSU/kernel/ksu.c 2>/dev/null | grep -i "version" | head -5 || true
+          else
+            echo "❌ SukiSU integration failed!"
+            exit 1
+          fi
+
+      - name: Configure kernel with SukiSU support
+        run: |
+          cd kernel_source
+          # 启用 KernelSU 相关配置
+          if [ -f "arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}" ]; then
+            # 确保 KSU 相关配置启用
+            echo "CONFIG_KPROBES=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
+            echo "CONFIG_HAVE_KPROBES=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
+            echo "CONFIG_KPROBE_EVENTS=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
+            echo "CONFIG_OVERLAY_FS=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
+            echo "CONFIG_KSU=y" >> arch/arm64/configs/${{ github.event.inputs.DEFCONFIG }}
+          else
+            echo "❌ Defconfig not found: ${{ github.event.inputs.DEFCONFIG }}"
+            echo "Available defconfigs:"
+            ls arch/arm64/configs/ | grep -i umi
+            exit 1
+          fi
+
+      - name: Build kernel
+        run: |
+          cd kernel_source
+          
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_COMPILER_STRING="$(clang --version | head -n 1)"
+          
+          # 如果有 clang，使用 clang 编译
+          if command -v clang &> /dev/null; then
+            export CC=clang
+            export CROSS_COMPILE=aarch64-linux-gnu-
+            export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            
+            MAKE_ARGS="
+              ARCH=arm64
+              CC=clang
+              CROSS_COMPILE=aarch64-linux-gnu-
+              LLVM=1
+              LLVM_IAS=1
+            "
+          else
+            export CROSS_COMPILE=aarch64-linux-gnu-
+            MAKE_ARGS="
+              ARCH=arm64
+              CROSS_COMPILE=aarch64-linux-gnu-
+            "
+          fi
+          
+          # 生成 defconfig
+          make O=out $MAKE_ARGS ${{ github.event.inputs.DEFCONFIG }}
+          
+          # 确认 KSU 启用
+          grep -q "CONFIG_KSU=y" out/.config && echo "✅ KSU enabled in config" || echo "⚠️ KSU not found in config"
+          
+          # 编译内核
+          make O=out $MAKE_ARGS -j$(nproc --all) 2>&1 | tail -50
+          
+          # 检查编译结果
+          if [ -f out/arch/arm64/boot/Image ]; then
+            echo "✅ Kernel Image built successfully"
+            ls -la out/arch/arm64/boot/Image
+          elif [ -f out/arch/arm64/boot/Image.gz ]; then
+            echo "✅ Kernel Image.gz built successfully"
+            ls -la out/arch/arm64/boot/Image.gz
+          else
+            echo "❌ Kernel build failed!"
+            exit 1
+          fi
+
+      - name: Collect DTB
+        run: |
+          cd kernel_source
+          # 查找并合并 DTB 文件
+          find out/arch/arm64/boot/dts -name "*.dtb" -exec cat {} + > out/arch/arm64/boot/dtb 2>/dev/null || true
+          if [ -f out/arch/arm64/boot/dtb ] && [ -s out/arch/arm64/boot/dtb ]; then
+            echo "✅ DTB collected"
+            ls -la out/arch/arm64/boot/dtb
+          else
+            echo "⚠️ No DTB files found (may not be needed)"
+          fi
+
+      - name: Package with AnyKernel3
+        run: |
+          # 克隆 AnyKernel3
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 anykernel
+          
+          # 清理不需要的文件
+          rm -rf anykernel/.git anykernel/.github anykernel/README.md
+          
+          # 复制本仓库中的自定义 anykernel.sh
+          cp $GITHUB_WORKSPACE/anykernel.sh anykernel/anykernel.sh
+          
+          # 创建 kernels 目录并复制编译产物
+          mkdir -p anykernel/kernels
+          
+          if [ -f kernel_source/out/arch/arm64/boot/Image ]; then
+            cp kernel_source/out/arch/arm64/boot/Image anykernel/kernels/Image
+          elif [ -f kernel_source/out/arch/arm64/boot/Image.gz ]; then
+            cp kernel_source/out/arch/arm64/boot/Image.gz anykernel/kernels/Image.gz
+          fi
+          
+          if [ -f kernel_source/out/arch/arm64/boot/dtb ] && [ -s kernel_source/out/arch/arm64/boot/dtb ]; then
+            cp kernel_source/out/arch/arm64/boot/dtb anykernel/kernels/dtb
+          fi
+          
+          # 打包为 zip
+          cd anykernel
+          zip -r9 ../Kernel_MIUI_umi_SukiSU_${{ env.BUILD_TIME }}.zip * -x *placeholder
+
+      - name: Upload kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel_MIUI_umi_SukiSU_${{ env.BUILD_TIME }}
+          path: Kernel_MIUI_umi_SukiSU_*.zip
+
+      - name: Create Release (optional)
+        if: success()
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ env.BUILD_TIME }}
+          name: "Kernel umi SukiSU ${{ env.BUILD_TIME }}"
+          body: |
+            ## Xiaomi 10 (umi) Kernel with SukiSU
+            
+            - Kernel version: ${{ env.KERNEL_VERSION }}
+            - SukiSU branch: ${{ github.event.inputs.SUKISU_BRANCH }}
+            - Source: ${{ github.event.inputs.KERNEL_REPO }} (${{ github.event.inputs.KERNEL_BRANCH }})
+            - Build time: ${{ env.BUILD_TIME }}
+            
+            ### 刷入方式
+            通过 TWRP Recovery 或 Franco Kernel Manager 刷入 zip 包
+          files: Kernel_MIUI_umi_SukiSU_*.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
